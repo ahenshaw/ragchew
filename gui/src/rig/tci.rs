@@ -459,7 +459,13 @@ impl Shared {
             return;
         }
         st.streaming = true;
-        drop(st);
+        // Sent with the status still locked. Every set takes that lock before
+        // it sends, so nothing can go out between these lines. That matters
+        // for `trx:0,true,tci`. Arriving between the format and `audio_start`
+        // (the reader starting the stream on `ready;` while the supervisor
+        // keys), it would find the stream off and transmit from the microphone.
+        // The lock order is status, then the writer, which is what `settle`
+        // keeps too.
         for line in [
             format!("audio_samplerate:{ASK_RATE};"),
             "audio_stream_sample_type:float32;".to_string(),
@@ -470,6 +476,7 @@ impl Shared {
                 return;
             }
         }
+        drop(st);
     }
 
     fn update(&self, f: impl FnOnce(&mut Status)) {
@@ -1100,6 +1107,12 @@ impl Transmitter for Tci {
         // plainly and transmits from whichever input its own settings name,
         // which is how a station on a cable is already set up.
         let from = if on && link.has_tx() { ",tci" } else { "" };
+        // And the stream on first, which keying from TCI needs. Normally it is
+        // already on and this does nothing. Just after a reconnect it may not
+        // be, and this makes sure it is before the key-down goes.
+        if !from.is_empty() {
+            link.shared.start_streaming();
+        }
         let cmd = format!("trx:0,{on}{from};");
         match link.settle(&cmd, |s| s.trx.heard, |s| s.trx.value == Some(on)) {
             Settled::Done => Ok(()),
@@ -1420,8 +1433,11 @@ mod tests {
             for line in burst {
                 out.extend(server_frame(OP_TEXT, line.as_bytes()));
             }
-            s.write_all(&out).unwrap();
+            // Kept before greeting, not after. A client that has seen `ready;`
+            // may be pushed to at once, and the connection to push down has to
+            // exist by then.
             *push.lock().unwrap() = s.try_clone().ok();
+            s.write_all(&out).unwrap();
 
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
