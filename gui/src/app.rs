@@ -239,12 +239,24 @@ fn outside_the_filter(width_hz: Option<f64>, sideband: bool) -> Vec<(f64, f64)> 
 /// `None` when the dial is unknown or the mode is not one of the four, rather
 /// than a number that would be wrong in a way nobody could see.
 fn on_the_band(dial: Option<f64>, mode: Option<&str>, audio_hz: f64) -> Option<f64> {
-    let sign = match mode? {
-        "USB" | "PKTUSB" | "DATA" | "DIGU" => 1.0,
-        "LSB" | "PKTLSB" | "DATA-REV" | "DIGL" => -1.0,
-        _ => return None,
-    };
-    Some(dial? + sign * audio_hz)
+    Some(dial? + sideband(mode?)? * audio_hz)
+}
+
+/// Which way an audio offset goes from the dial in `mode`: up on an upper
+/// sideband, down on a lower one, and `None` where an offset is not a
+/// displacement at all.
+///
+/// Each rig names its sidebands in its own words, and they are all here: plain
+/// USB and LSB, then the data modes as hamlib, Elecraft, Yaesu and TCI spell
+/// them. One list, because there used to be two (this one and the passband
+/// check), and the Yaesu's `DATA-USB` was missing from both, so a Yaesu in its
+/// data mode had no on-band frequency and was never spotted.
+fn sideband(mode: &str) -> Option<f64> {
+    match mode {
+        "USB" | "PKTUSB" | "DATA" | "DATA-USB" | "DIGU" => Some(1.0),
+        "LSB" | "PKTLSB" | "DATA-REV" | "DATA-LSB" | "DIGL" => Some(-1.0),
+        _ => None,
+    }
 }
 
 /// The same, in the fixed places a dial has.
@@ -3143,13 +3155,10 @@ impl App {
         }
     }
 
-    /// Whether the rig is in a mode where an audio passband means anything —
-    /// the same four that make an audio offset a frequency.
+    /// Whether the rig is in a mode where an audio passband means anything:
+    /// the same modes that make an audio offset a frequency.
     fn rig_passband_mode(&self) -> bool {
-        matches!(
-            self.ptt_state().dial_mode.as_deref(),
-            Some("USB" | "LSB" | "PKTUSB" | "PKTLSB" | "DATA" | "DATA-REV" | "DIGU" | "DIGL")
-        )
+        self.ptt_state().dial_mode.as_deref().and_then(sideband).is_some()
     }
 
     /// What the transmitter is doing, as far as anything can tell.
@@ -7692,9 +7701,11 @@ mod tests {
         assert_eq!(on_the_band(dial, Some("DATA"), 1500.0), Some(14_075_500.0));
         assert_eq!(on_the_band(dial, Some("LSB"), 1500.0), Some(14_072_500.0));
         assert_eq!(on_the_band(dial, Some("DATA-REV"), 1500.0), Some(14_072_500.0));
-        // TCI's names for the data sidebands.
+        // TCI's names for the data sidebands, and a Yaesu's.
         assert_eq!(on_the_band(dial, Some("DIGU"), 1500.0), Some(14_075_500.0));
         assert_eq!(on_the_band(dial, Some("DIGL"), 1500.0), Some(14_072_500.0));
+        assert_eq!(on_the_band(dial, Some("DATA-USB"), 1500.0), Some(14_075_500.0));
+        assert_eq!(on_the_band(dial, Some("DATA-LSB"), 1500.0), Some(14_072_500.0));
 
         // Nothing is printed where an offset is not a displacement from the
         // dial, or where the dial is unknown.
@@ -7702,6 +7713,42 @@ mod tests {
         assert_eq!(on_the_band(dial, Some("CW"), 1500.0), None);
         assert_eq!(on_the_band(dial, None, 1500.0), None);
         assert_eq!(on_the_band(None, Some("USB"), 1500.0), None);
+    }
+
+    /// Every rig's own words for its data sidebands place a station, and they
+    /// are the words that rig actually offers. Checked against each rig's mode
+    /// list, so renaming a mode there without adding it here fails, which is
+    /// how a Yaesu's `DATA-USB` went unplaced before.
+    #[test]
+    fn every_rigs_data_sidebands_place_a_station() {
+        // Only the kind matters to `modes_for`, not the address or the port.
+        let host = String::new();
+        // With no radios compiled in nothing is pushed, and the `mut` is idle.
+        #[allow(unused_mut)]
+        let mut rigs: Vec<(rig::Keying, &str, &str)> =
+            vec![(rig::Keying::RigCtld { host: host.clone(), port: 0 }, "PKTUSB", "PKTLSB")];
+        #[cfg(feature = "elecraft")]
+        rigs.push((
+            rig::Keying::Elecraft { device: host.clone(), baud: 0 },
+            "DATA",
+            "DATA-REV",
+        ));
+        #[cfg(feature = "yaesu")]
+        rigs.push((
+            rig::Keying::Yaesu { device: host.clone(), baud: 0 },
+            "DATA-USB",
+            "DATA-LSB",
+        ));
+        #[cfg(feature = "tci")]
+        rigs.push((rig::Keying::Tci { host: host.clone(), port: 0 }, "DIGU", "DIGL"));
+        for (keying, up, down) in rigs {
+            let offered = rig::modes_for(&keying);
+            for m in [up, down, "USB", "LSB"] {
+                assert!(offered.contains(&m), "{keying:?} does not offer {m}: {offered:?}");
+            }
+            assert_eq!(sideband(up), Some(1.0), "{up} on {keying:?}");
+            assert_eq!(sideband(down), Some(-1.0), "{down} on {keying:?}");
+        }
     }
 
     /// A frequency reads as a frequency, in the groups an operator says out
