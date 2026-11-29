@@ -299,8 +299,25 @@ pub struct LiveAudio {
     /// Human name of the device in use, for showing it.
     pub device_name: String,
     pub in_rate: u32,
-    _stream: cpal::Stream,
+    _stream: Feed,
 }
+
+/// What keeps a capture running. Held, never read: dropping it stops the audio.
+#[allow(dead_code)]
+enum Feed {
+    Cpal(cpal::Stream),
+    /// Audio from a TCI server, over the same link as the rig control.
+    #[cfg(feature = "tci")]
+    Tci(crate::rig::tci::Attached),
+}
+
+/// The device id that names a TCI server's receive audio rather than a sound
+/// card: `tci:` and the server's address.
+///
+/// The address is in the id, not looked up from the rig settings, so the
+/// capture can be opened by something that knows only the id. The app keeps
+/// the two in step when the rig's address is edited.
+pub const TCI_PREFIX: &str = "tci:";
 
 impl LiveAudio {
     /// Start or stop feeding a recording from this capture.
@@ -468,6 +485,10 @@ impl LiveAudio {
     /// format, which is the first thing to check when a capture that worked on
     /// one machine hears nothing on another.
     pub fn start(id: Option<&str>, health: Arc<Health>) -> Result<LiveAudio, String> {
+        #[cfg(feature = "tci")]
+        if let Some(addr) = id.and_then(|i| i.strip_prefix(TCI_PREFIX)) {
+            return LiveAudio::start_tci(addr);
+        }
         let host = cpal::default_host();
         let device = match id {
             Some(want) => host
@@ -554,7 +575,44 @@ impl LiveAudio {
         .map_err(|e| e.to_string())?;
 
         stream.play().map_err(|e| e.to_string())?;
-        Ok(LiveAudio { buf, device_id, device_name, in_rate, _stream: stream })
+        Ok(LiveAudio { buf, device_id, device_name, in_rate, _stream: Feed::Cpal(stream) })
+    }
+
+    /// Capture the receive audio a TCI server sends.
+    ///
+    /// The rate and channel count are whatever each block's header says, which
+    /// is not always what was asked for, so the resampler is built from the
+    /// first block and rebuilt if a later one differs. From there on it is
+    /// the same path as a sound card: same resampler, same buffer, same stall
+    /// accounting.
+    ///
+    /// Waits for the server to answer before saying the capture is open, so
+    /// that a server not running is reported here, and the caller can fall back
+    /// as it does for a sound card unplugged, rather than hearing nothing.
+    #[cfg(feature = "tci")]
+    fn start_tci(addr: &str) -> Result<LiveAudio, String> {
+        let link = crate::rig::tci::link(addr);
+        link.wait_ready(Duration::from_secs(2)).map_err(|e| e.to_string())?;
+        diag_info!("audio", "taking receive audio from TCI at {addr} -> {RATE} Hz mono");
+        let buf = Arc::new(Mutex::new(AudioBuf::new(RATE as usize * 300))); // 5 min
+        let b = buf.clone();
+        let mut rs: Option<(u32, usize, Resampler)> = None;
+        let attached = link.attach_rx(Box::new(move |samples: &[f32], rate: u32, channels: usize| {
+            if rs.as_ref().is_none_or(|(r, c, _)| (*r, *c) != (rate, channels)) {
+                diag_info!("audio", "TCI receive audio is {rate} Hz, {channels} ch");
+                rs = Some((rate, channels, Resampler::new(rate, channels)));
+            }
+            let (.., r) = rs.as_mut().expect("just made");
+            let out = r.process(samples);
+            b.lock().unwrap().append(&out);
+        }));
+        Ok(LiveAudio {
+            buf,
+            device_id: format!("{TCI_PREFIX}{addr}"),
+            device_name: format!("TCI at {addr}"),
+            in_rate: RATE,
+            _stream: Feed::Tci(attached),
+        })
     }
 }
 

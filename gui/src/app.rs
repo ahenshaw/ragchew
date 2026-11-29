@@ -240,8 +240,8 @@ fn outside_the_filter(width_hz: Option<f64>, sideband: bool) -> Vec<(f64, f64)> 
 /// than a number that would be wrong in a way nobody could see.
 fn on_the_band(dial: Option<f64>, mode: Option<&str>, audio_hz: f64) -> Option<f64> {
     let sign = match mode? {
-        "USB" | "PKTUSB" | "DATA" => 1.0,
-        "LSB" | "PKTLSB" | "DATA-REV" => -1.0,
+        "USB" | "PKTUSB" | "DATA" | "DIGU" => 1.0,
+        "LSB" | "PKTLSB" | "DATA-REV" | "DIGL" => -1.0,
         _ => return None,
     };
     Some(dial? + sign * audio_hz)
@@ -470,6 +470,16 @@ const KEYERS: &[Keyer] = &[
                 for these: a Yaesu reports its width as a table index rather than a number \
                 of hertz. Not the older FT-817 or FT-857, which speak a different CAT.",
     },
+    #[cfg(feature = "tci")]
+    Keyer {
+        tag: "tci",
+        label: "TCI",
+        hover: "a rig that serves TCI (a SunSDR through ExpertSDR3, Thetis, sdroxide), at \
+                the address below; 50001 is the usual port. TCI can carry the audio too: \
+                pick TCI under Audio input and Audio output to do without an audio cable, \
+                or keep the sound cards as they are. Power is not shown: TCI gives it as a \
+                percentage of a maximum it never states.",
+    },
 ];
 
 /// The word for a setting, as written to the settings file.
@@ -481,12 +491,31 @@ fn keying_tag(keying: &rig::Keying) -> &'static str {
         rig::Keying::Elecraft { .. } => "elecraft",
         #[cfg(feature = "yaesu")]
         rig::Keying::Yaesu { .. } => "yaesu",
+        #[cfg(feature = "tci")]
+        rig::Keying::Tci { .. } => "tci",
     }
 }
 
 /// Where `rigctld` listens unless told otherwise — hamlib's own default.
 const DEFAULT_RIG_HOST: &str = "127.0.0.1";
 const DEFAULT_RIG_PORT: u16 = 4532;
+
+/// The port to show when the operator switches to the transport `tag`.
+///
+/// `rigctld` and TCI share the host and port fields, because both are an
+/// address and an operator uses one at a time. Each has its own usual port,
+/// though. A port still at the other transport's default moves to this one's.
+/// One the operator typed is left alone.
+fn default_port_for(tag: &str, port: u16) -> u16 {
+    #[cfg(feature = "tci")]
+    match (tag, port) {
+        ("tci", DEFAULT_RIG_PORT) => return rig::tci::DEFAULT_PORT,
+        ("rigctld", rig::tci::DEFAULT_PORT) => return DEFAULT_RIG_PORT,
+        _ => {}
+    }
+    let _ = tag;
+    port
+}
 
 /// Most text one arrival may slide in, in characters.
 ///
@@ -3065,6 +3094,11 @@ impl App {
                 device: self.rig_device.clone(),
                 baud: self.rig_baud,
             },
+            #[cfg(feature = "tci")]
+            "tci" => rig::Keying::Tci {
+                host: self.rig_host.clone(),
+                port: self.rig_port,
+            },
             _ => rig::Keying::None,
         }
     }
@@ -3079,6 +3113,34 @@ impl App {
             self.ptt = Some(rig::Ptt::start(&self.rig, rig::Limits::default()));
             diag_info!("rig", "keying through {}", rig::open(&self.rig).describe());
         }
+        self.follow_tci_address();
+    }
+
+    /// Keep audio taken from TCI pointed at the rig's TCI address.
+    ///
+    /// The audio ids carry the address they were picked at (see
+    /// [`crate::audio::TCI_PREFIX`]), so editing the rig's address would
+    /// otherwise leave the audio on the old one. Only an id that is already
+    /// TCI is touched, and only when the rig is TCI, so a sound card picked
+    /// for either direction stays exactly as it was.
+    fn follow_tci_address(&mut self) {
+        let Some(addr) = self.rig.tci_addr() else { return };
+        let want = format!("{}{addr}", crate::audio::TCI_PREFIX);
+        let is_tci = |id: &Option<String>| {
+            id.as_deref().is_some_and(|i| i.starts_with(crate::audio::TCI_PREFIX))
+        };
+        if is_tci(&self.preferred_output) && self.preferred_output.as_deref() != Some(&want) {
+            self.preferred_output = Some(want.clone());
+            if self.tx.as_ref().is_none_or(|t| t.busy_for() <= 0.0) {
+                self.tx = None;
+            }
+        }
+        if is_tci(&self.preferred_input) && self.preferred_input.as_deref() != Some(&want) {
+            self.preferred_input = Some(want.clone());
+            if let Some(lm) = self.live.as_mut() {
+                lm.open(Some(want));
+            }
+        }
     }
 
     /// Whether the rig is in a mode where an audio passband means anything —
@@ -3086,7 +3148,7 @@ impl App {
     fn rig_passband_mode(&self) -> bool {
         matches!(
             self.ptt_state().dial_mode.as_deref(),
-            Some("USB" | "LSB" | "PKTUSB" | "PKTLSB" | "DATA" | "DATA-REV")
+            Some("USB" | "LSB" | "PKTUSB" | "PKTLSB" | "DATA" | "DATA-REV" | "DIGU" | "DIGL")
         )
     }
 
@@ -3993,6 +4055,20 @@ impl App {
             self.warn(format!("not transmitting: {why}"));
             return;
         }
+        // Transmit audio over TCI is pulled by the rig, and only while it is
+        // transmitting from TCI, which only the TCI keying asks it to do.
+        // Keyed any other way it would never be pulled, and the over would be
+        // a carrier with nothing on it.
+        let tci_out = self
+            .preferred_output
+            .as_deref()
+            .is_some_and(|o| o.starts_with(crate::audio::TCI_PREFIX));
+        if tci_out && self.rig.tci_addr().is_none() {
+            self.warn(
+                "not transmitting: the audio output is TCI, and the rig is not keyed through TCI",
+            );
+            return;
+        }
         if self.tx.is_none() {
             match Tx::start(self.preferred_output.as_deref()) {
                 Ok(t) => self.tx = Some(t),
@@ -4586,6 +4662,22 @@ impl App {
                         };
                         let current =
                             if live { live_selected.clone() } else { self.preferred_input.clone() };
+                        // The rig's own receive audio, when the rig is a TCI
+                        // server: offered first, as the one input that needs
+                        // no cable. A sound card stays a choice either way.
+                        if let Some(addr) = self.rig.tci_addr() {
+                            let id = format!("{}{addr}", crate::audio::TCI_PREFIX);
+                            let on = current.as_ref() == Some(&id);
+                            if ui
+                                .selectable_label(on, "TCI — the rig's receive audio")
+                                .on_hover_text(format!("over the rig's own link, {addr}"))
+                                .clicked()
+                            {
+                                chosen_device = Some(id);
+                                ui.close();
+                            }
+                            ui.separator();
+                        }
                         for d in &devices {
                             let on = current.as_ref() == Some(&d.id);
                             // The PipeWire PCMs get a submenu, because with
@@ -4725,6 +4817,21 @@ impl App {
                             chosen_output = Some(None);
                             ui.close();
                         }
+                        if let Some(addr) = self.rig.tci_addr() {
+                            let id = format!("{}{addr}", crate::audio::TCI_PREFIX);
+                            let on = self.preferred_output.as_ref() == Some(&id);
+                            if ui
+                                .selectable_label(on, "TCI — straight to the rig")
+                                .on_hover_text(format!(
+                                    "over the rig's own link, {addr}; keying then asks the rig \
+                                     to transmit this audio rather than its microphone"
+                                ))
+                                .clicked()
+                            {
+                                chosen_output = Some(Some(id));
+                                ui.close();
+                            }
+                        }
                         for d in crate::audio::output_devices(show_all) {
                             let on = self.preferred_output.as_ref() == Some(&d.id);
                             if ui.selectable_label(on, &d.label).clicked() {
@@ -4763,6 +4870,7 @@ impl App {
                             // silently keying a rig the operator did not pick
                             // is the one outcome worth ruling out.
                             if let Some(k) = KEYERS.get(pick) {
+                                self.rig_port = default_port_for(k.tag, self.rig_port);
                                 let keying = self.keying_for(k.tag);
                                 self.set_keying(keying);
                             }
@@ -4847,7 +4955,7 @@ impl App {
                                 self.set_keying(keying);
                             }
                         }
-                        if matches!(self.rig, rig::Keying::RigCtld { .. }) {
+                        if self.rig.over_a_socket() {
                             let mut host = self.rig_host.clone();
                             let mut port = self.rig_port;
                             // The same two-column grid as the cable panel, so
@@ -4879,13 +4987,14 @@ impl App {
                             // air on the way past: an address being typed into
                             // is an address that is wrong most of the time, and
                             // a half-typed one must not be left keying anything.
+                            //
+                            // As whichever transport is selected, asked for by
+                            // its tag, the same way the cable panel does it.
                             if host != self.rig_host || port != self.rig_port {
                                 self.rig_host = host;
                                 self.rig_port = port;
-                                self.set_keying(rig::Keying::RigCtld {
-                                    host: self.rig_host.clone(),
-                                    port: self.rig_port,
-                                });
+                                let keying = self.keying_for(keying_tag(&self.rig));
+                                self.set_keying(keying);
                             }
 
                         }
@@ -7237,6 +7346,63 @@ mod tests {
         assert!(!rig::Keying::RigCtld { host: "x".into(), port: 1 }.on_a_cable());
     }
 
+    /// TCI and `rigctld` share the address fields. Switching between them
+    /// keeps an address the operator typed, and moves a port that is still the
+    /// other one's default.
+    #[test]
+    #[cfg(feature = "tci")]
+    fn tci_and_rigctld_share_an_address_but_not_a_default_port() {
+        let mut app = App::base((0.0, 4000.0));
+        app.rig_host = "10.0.0.5".to_string();
+        app.rig_port = default_port_for("tci", DEFAULT_RIG_PORT);
+        assert_eq!(app.rig_port, 50001);
+        let tci = app.keying_for("tci");
+        assert_eq!(tci, rig::Keying::Tci { host: "10.0.0.5".into(), port: 50001 });
+        assert!(tci.over_a_socket() && !tci.on_a_cable());
+        assert_eq!(tci.tci_addr().as_deref(), Some("10.0.0.5:50001"));
+        assert_eq!(default_port_for("rigctld", 50001), DEFAULT_RIG_PORT);
+        assert_eq!(default_port_for("tci", 40001), 40001, "a typed port is the operator's");
+        assert_eq!(default_port_for("rigctld", 40001), 40001);
+        assert_eq!(rig::Keying::RigCtld { host: "x".into(), port: 1 }.tci_addr(), None);
+    }
+
+    /// Audio taken from TCI follows the rig's address when it is edited, and a
+    /// sound card picked for the other direction is left exactly as it was.
+    /// Taking the audio from the rig is an option, never a replacement.
+    #[test]
+    #[cfg(feature = "tci")]
+    fn tci_audio_follows_the_rigs_address_and_leaves_sound_cards_alone() {
+        // A port nothing listens on, so the supervisor's first poll is refused
+        // at once rather than reaching for a real address.
+        let closed =
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut app = App::base((0.0, 4000.0));
+        app.preferred_input = Some(format!("tci:127.0.0.1:{closed}"));
+        app.preferred_output = Some("alsa:plughw:CARD=Rig,DEV=0".to_string());
+        app.rig_host = "127.0.0.1".into();
+        app.rig_port = closed;
+        app.set_keying(app.keying_for("tci"));
+        let at = |port: u16| format!("tci:127.0.0.1:{port}");
+        assert_eq!(app.preferred_input, Some(at(closed)));
+
+        let moved = closed.wrapping_add(1).max(1);
+        app.rig_port = moved;
+        app.set_keying(app.keying_for("tci"));
+        assert_eq!(app.preferred_input, Some(at(moved)));
+        assert_eq!(app.preferred_output.as_deref(), Some("alsa:plughw:CARD=Rig,DEV=0"));
+
+        // Off TCI, nothing is rewritten. The id stays, so going back finds it.
+        app.set_keying(rig::Keying::None);
+        assert_eq!(app.preferred_input, Some(at(moved)));
+
+        let written = app.settings();
+        assert_eq!(written.rig_keying, "none");
+        let mut again = App::base((0.0, 4000.0));
+        again.apply(Settings { rig_keying: "tci".into(), ..written });
+        assert_eq!(again.rig, rig::Keying::Tci { host: "127.0.0.1".into(), port: moved });
+        assert_eq!(again.settings().rig_keying, "tci");
+    }
+
     /// The rate the settings start at is the one the radio leaves the factory
     /// at. Two constants, in two crates' worth of reasons to change
     /// independently, and only one of them is what the operator first sees.
@@ -7526,6 +7692,9 @@ mod tests {
         assert_eq!(on_the_band(dial, Some("DATA"), 1500.0), Some(14_075_500.0));
         assert_eq!(on_the_band(dial, Some("LSB"), 1500.0), Some(14_072_500.0));
         assert_eq!(on_the_band(dial, Some("DATA-REV"), 1500.0), Some(14_072_500.0));
+        // TCI's names for the data sidebands.
+        assert_eq!(on_the_band(dial, Some("DIGU"), 1500.0), Some(14_075_500.0));
+        assert_eq!(on_the_band(dial, Some("DIGL"), 1500.0), Some(14_072_500.0));
 
         // Nothing is printed where an offset is not a displacement from the
         // dial, or where the dial is unknown.

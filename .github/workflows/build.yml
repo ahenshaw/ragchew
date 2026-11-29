@@ -128,7 +128,10 @@ jobs:
             "yaesu" \
             "desktop,elecraft" \
             "desktop,yaesu" \
-            "desktop,elecraft,yaesu"
+            "desktop,elecraft,yaesu" \
+            "tci" \
+            "desktop,tci" \
+            "desktop,elecraft,yaesu,tci"
           do
             cargo check -p ragchew-gui --no-default-features \
               ${features:+--features "$features"} --tests

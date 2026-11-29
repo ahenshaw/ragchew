@@ -312,13 +312,27 @@ path work with no radio on the bench:
 rigctld -m 1 -r /dev/null --set-conf=ptt_type=RIG
 ```
 
+A rig that serves **TCI** is **☰ ▸ Rig ▸ TCI** and its address: a SunSDR
+through ExpertSDR3, Thetis, or sdroxide. 50001 is the usual port. TCI is one
+WebSocket that carries the audio as well as the control, so once the rig is set
+to TCI, **Audio input** and **Audio output** each offer the rig itself as well
+as the sound cards. Pick it for both and there is no audio cable, real or
+virtual, anywhere in the station. Keying then asks the rig to transmit this
+app's audio rather than its microphone. Pick a sound card for either and that
+direction works exactly as before, with the rig keyed plainly and transmitting
+from whichever input its own settings name. A dial turned on the radio shows up
+at once rather than at the next poll, because a TCI server says so without
+being asked. Power is not shown, because TCI gives it as a percentage of a
+maximum it never states.
+
 ### Builds without a radio in them
 
 Each directly-driven radio is its own cargo feature, so a build carries only the
-protocols it will use. `elecraft` and `yaesu` are both on by default.
+protocols it will use, and so is TCI. `elecraft`, `yaesu` and `tci` are all on
+by default.
 
 ```
-cargo build --release                                              # rigctld + both radios
+cargo build --release                                              # rigctld + all three
 cargo build --release -p ragchew-gui --no-default-features \
     --features desktop,yaesu                                       # rigctld + Yaesu
 cargo build --release -p ragchew-gui --no-default-features \

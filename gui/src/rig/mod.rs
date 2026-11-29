@@ -48,6 +48,10 @@ pub mod yaesu;
 /// the rig features turn on rather than the operator.
 #[cfg(feature = "serial")]
 pub mod serial;
+/// A rig served over TCI, Expert Electronics' WebSocket interface: control and
+/// audio on one link. Behind `tci`.
+#[cfg(feature = "tci")]
+pub mod tci;
 
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
@@ -82,6 +86,10 @@ pub enum Keying {
     /// Elecraft, and a different command set behind the same kind of link.
     #[cfg(feature = "yaesu")]
     Yaesu { device: String, baud: u32 },
+    /// A rig that serves TCI: a SunSDR through ExpertSDR3, Thetis, sdroxide.
+    /// Reached over a socket like `rigctld`, and able to carry the audio too.
+    #[cfg(feature = "tci")]
+    Tci { host: String, port: u16 },
 }
 
 impl Keying {
@@ -99,6 +107,29 @@ impl Keying {
             Keying::Elecraft { .. } => true,
             #[cfg(feature = "yaesu")]
             Keying::Yaesu { .. } => true,
+            #[cfg(feature = "tci")]
+            Keying::Tci { .. } => false,
+        }
+    }
+
+    /// Whether the rig is reached at a network address, and so has a host and
+    /// a port to configure. The other half of [`Keying::on_a_cable`].
+    pub fn over_a_socket(&self) -> bool {
+        match self {
+            Keying::RigCtld { .. } => true,
+            #[cfg(feature = "tci")]
+            Keying::Tci { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// The address of a TCI server, if that is what this is. The audio
+    /// input and output can be taken from the same link.
+    pub fn tci_addr(&self) -> Option<String> {
+        match self {
+            #[cfg(feature = "tci")]
+            Keying::Tci { host, port } => Some(format!("{host}:{port}")),
+            _ => None,
         }
     }
 }
@@ -606,6 +637,8 @@ pub fn modes_for(keying: &Keying) -> &'static [&'static str] {
         Keying::Elecraft { .. } => elecraft::MODES,
         #[cfg(feature = "yaesu")]
         Keying::Yaesu { .. } => yaesu::MODES,
+        #[cfg(feature = "tci")]
+        Keying::Tci { .. } => tci::MODES,
     }
 }
 
@@ -616,6 +649,8 @@ pub fn open(keying: &Keying) -> Box<dyn Transmitter> {
     match keying {
         Keying::None => Box::new(Unkeyed),
         Keying::RigCtld { host, port } => Box::new(RigCtld::new(host, *port)),
+        #[cfg(feature = "tci")]
+        Keying::Tci { host, port } => Box::new(tci::Tci::new(host, *port)),
         #[cfg(feature = "yaesu")]
         Keying::Yaesu { device, baud } => match serial::Port::open(device, *baud) {
             Ok(port) => {

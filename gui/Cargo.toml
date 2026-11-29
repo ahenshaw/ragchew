@@ -18,7 +18,7 @@ name = "ragchew"
 path = "src/main.rs"
 
 [features]
-default = ["desktop", "elecraft", "yaesu"]
+default = ["desktop", "elecraft", "yaesu", "tci"]
 # The interactive eframe app + live audio. Disable (`--no-default-features`) to
 # build just the pure rendering pieces (e.g. the render_png example) without the
 # windowing/audio stack.
@@ -63,6 +63,13 @@ elecraft = ["cat"]
 # through the FT-450D and FTDX3000. The older 5-byte binary CAT of an FT-817 or
 # FT-857 is a different protocol and is not this.
 yaesu = ["cat"]
+
+# A rig that serves TCI, Expert Electronics' interface: a SunSDR through
+# ExpertSDR3, Thetis, sdroxide. Over a WebSocket rather than a cable, and the one
+# rig here that can carry the audio as well as the control, so a station using
+# it needs no audio cable, real or virtual. Choosing it changes nothing about
+# the sound-card paths, which stay available whichever rig is selected.
+tci = []
 
 [dependencies]
 ragchew = { path = ".." }

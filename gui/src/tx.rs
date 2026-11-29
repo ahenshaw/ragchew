@@ -352,12 +352,28 @@ pub struct Tx {
     /// Raised to tell the player to let go of the burst it is playing. Consumed
     /// by the callback, which fades rather than cuts — see [`ABORT_FADE_S`].
     stop: Arc<AtomicBool>,
-    _stream: cpal::Stream,
+    _stream: Sink,
+}
+
+/// What keeps an output running. Held, never read: dropping it stops the audio.
+#[allow(dead_code)]
+enum Sink {
+    Cpal(cpal::Stream),
+    /// A TCI server, which pulls the audio as it transmits it.
+    #[cfg(feature = "tci")]
+    Tci(crate::rig::tci::Attached),
 }
 
 impl Tx {
     /// Open the output device with this id, or the default output.
+    ///
+    /// An id beginning [`crate::audio::TCI_PREFIX`] is a TCI server rather than
+    /// a sound card. See [`Tx::start_tci`].
     pub fn start(id: Option<&str>) -> Result<Tx, String> {
+        #[cfg(feature = "tci")]
+        if let Some(addr) = id.and_then(|i| i.strip_prefix(crate::audio::TCI_PREFIX)) {
+            return Tx::start_tci(addr);
+        }
         let host = cpal::default_host();
         let device = match id {
             Some(want) => host
@@ -427,7 +443,46 @@ impl Tx {
             sched: Vec::new(),
             next_id: 0,
             stop,
-            _stream: stream,
+            _stream: Sink::Cpal(stream),
+        })
+    }
+
+    /// Transmit through a TCI server.
+    ///
+    /// The same queue and the same [`Player`] as a sound card. The difference
+    /// is who asks for samples. A card's callback asks on the card's clock; here
+    /// each `TX_CHRONO` the server sends asks, on the rig's clock, and only
+    /// while the rig is transmitting from TCI. Between transmissions nothing
+    /// is pulled and nothing needs to be: the player fills with silence until a
+    /// burst's moment comes, wherever that buffer is going.
+    ///
+    /// The player is built at the rate of the first chrono, because that is
+    /// the first time the rate is known for certain, and rebuilt if it
+    /// changes.
+    #[cfg(feature = "tci")]
+    fn start_tci(addr: &str) -> Result<Tx, String> {
+        let link = crate::rig::tci::link(addr);
+        link.wait_ready(std::time::Duration::from_secs(2)).map_err(|e| e.to_string())?;
+        let queue: Arc<Mutex<VecDeque<Burst>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (q, st) = (queue.clone(), stop.clone());
+        let mut player: Option<(u32, usize, Player)> = None;
+        let attached = link.attach_tx(Box::new(move |buf: &mut [f32], rate: u32, channels: usize| {
+            if player.as_ref().is_none_or(|(r, c, _)| (*r, *c) != (rate, channels)) {
+                player = Some((rate, channels, Player::new(rate, channels, q.clone(), st.clone())));
+            }
+            let (.., p) = player.as_mut().expect("just made");
+            p.fill(buf, |v| v);
+        }));
+        Ok(Tx {
+            queue,
+            device_name: format!("TCI at {addr}"),
+            out_rate: RATE,
+            busy_until: 0.0,
+            sched: Vec::new(),
+            next_id: 0,
+            stop,
+            _stream: Sink::Tci(attached),
         })
     }
 
